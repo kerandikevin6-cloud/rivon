@@ -21,7 +21,11 @@
   if (!A.mountChrome()) return;   /* not signed in */
 
   var page = document.getElementById('page');
-  var state = { q: '', kyc: 'all', status: 'all' };
+  var state = { q: '', kyc: 'all', status: 'all', page: 0 };
+  /* The API hands back at most this many per request (it caps at 200),
+     so anything past the first page used to be unreachable: the card said
+     "100 of 342" and there was no way to see the other 242. */
+  var PER_PAGE = 100;
   var rows = [];
   var total = 0;
   var loading = false;
@@ -33,6 +37,7 @@
      immediate. */
   function search(value) {
     state.q = value;
+    state.page = 0;
     clearTimeout(timer);
     timer = setTimeout(load, A.data.live ? 300 : 0);
   }
@@ -40,8 +45,19 @@
   async function load() {
     loading = true; failure = null; paint();
     try {
-      var out = await A.data.users({ q: state.q, kyc: state.kyc, status: state.status });
+      var out = await A.data.users({
+        q: state.q, kyc: state.kyc, status: state.status,
+        limit: PER_PAGE, offset: state.page * PER_PAGE
+      });
       rows = out.users; total = out.total;
+      /* A page that has emptied out under us (accounts deleted, or a
+         filter narrowed elsewhere) steps back rather than showing
+         "No accounts" while there are some on the page before. */
+      var last = Math.max(0, Math.ceil(total / PER_PAGE) - 1);
+      if (!rows.length && total > 0 && last < state.page) {
+        state.page = last;
+        return load();
+      }
     } catch (err) {
       failure = err.message;
     }
@@ -100,8 +116,20 @@
       '</tr>';
     }));
 
-    page.innerHTML = filters +
-      A.card(loading ? 'Accounts' : rows.length + ' of ' + total + ' accounts', body, '', true);
+    var pages = Math.max(1, Math.ceil(total / PER_PAGE));
+    var first = state.page * PER_PAGE;
+    var title = loading || !rows.length ? 'Accounts'
+      : (first + 1) + '-' + (first + rows.length) + ' of ' + total + ' accounts';
+    var pager = (!loading && !failure && pages > 1)
+      ? '<span class="muted" style="font-size:12px;margin-right:8px">Page ' +
+          (state.page + 1) + ' of ' + pages + '</span>' +
+        '<button class="btn btn-ghost btn-sm" data-pg="prev"' +
+          (state.page === 0 ? ' disabled' : '') + '>Previous</button> ' +
+        '<button class="btn btn-ghost btn-sm" data-pg="next"' +
+          (state.page >= pages - 1 ? ' disabled' : '') + '>Next</button>'
+      : '';
+
+    page.innerHTML = filters + A.card(title, body, pager, true);
     wire();
   }
 
@@ -116,22 +144,34 @@
       });
     }
     var kyc = document.getElementById('kyc');
-    if (kyc) kyc.addEventListener('change', function () { state.kyc = this.value; load(); });
+    if (kyc) kyc.addEventListener('change', function () { state.kyc = this.value; state.page = 0; load(); });
 
     var seg = document.getElementById('statusSeg');
     if (seg) seg.addEventListener('click', function (e) {
       var b = e.target.closest('[data-status]');
-      if (b) { state.status = b.getAttribute('data-status'); load(); }
+      if (b) { state.status = b.getAttribute('data-status'); state.page = 0; load(); }
+    });
+
+    Array.prototype.forEach.call(document.querySelectorAll('[data-pg]'), function (b) {
+      b.addEventListener('click', function () {
+        state.page += b.getAttribute('data-pg') === 'next' ? 1 : -1;
+        load();
+        window.scrollTo(0, 0);
+      });
     });
 
     var retry = document.getElementById('retry');
     if (retry) retry.addEventListener('click', load);
 
-    page.addEventListener('click', function (e) {
-      var row = e.target.closest('[data-user]');
-      if (row) showUser(row.getAttribute('data-user'));
-    });
   }
+
+  /* Bound once, not in wire(): #page outlives every repaint, so a
+     listener added per paint stacked up and one click opened the
+     panel once for every page turned. */
+  page.addEventListener('click', function (e) {
+    var row = e.target.closest('[data-user]');
+    if (row) showUser(row.getAttribute('data-user'));
+  });
 
   /* ---------------- the VIP handset ----------------
      A VIP deposits from the companion M-Pesa app instead of from a real
